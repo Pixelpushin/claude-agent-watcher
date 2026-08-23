@@ -12,10 +12,12 @@ ever touches paths under $HOME, resolved at runtime.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -30,17 +32,35 @@ CLAUDE_PROJECTS_DIR = Path(os.path.expanduser("~/.claude/projects"))
 # available (confirmed empirically: `lsof` does not reliably show these
 # files as held open by the writing process, so we can't rely on that).
 RUNNING_WINDOW_SECS = 90          # touched this recently -> actively running
-STALLED_WINDOW_SECS = 10 * 60     # touched more recently than this (but not
-                                   # within RUNNING_WINDOW_SECS) -> "stalled":
-                                   # it was active a moment ago and then the
-                                   # single most-recent file abruptly stopped
-                                   # growing. Beyond this window we assume the
-                                   # sub-agent simply finished (or the machine
-                                   # has been idle) and call it "idle" — that
-                                   # is the normal, common case and NOT an
-                                   # error state.
+# IMPORTANT, HONEST LIMITATION: Claude Code writes no explicit "this agent is
+# done" marker into these transcripts. A sub-agent that finished normally and
+# one that died mid-task look IDENTICAL from the outside: a burst of writes,
+# then silence. There is no way to tell them apart from the filesystem alone.
+# Given that, this threshold is set deliberately long — long enough that a
+# real gap this size is genuinely unusual, not just "the normal pause between
+# one agent finishing and the next one being dispatched" (which routinely
+# runs several minutes on its own). Even so, treat "stalled" as a nudge to go
+# check, not a confident diagnosis — see the notification copy in app.py.
+STALLED_WINDOW_SECS = 30 * 60
 ERROR_SCAN_WINDOW_SECS = 5 * 60   # only grep files touched in the last 5 min
 RATE_LIMIT_LINE_THRESHOLD = 25    # >this many 429/529 hits -> rate_limited
+
+# --- stall detection: cadence, not just a raw time window -----------------
+# A pure "time since last write" window can't distinguish "was actively
+# working and abruptly died" from "the last agent finished a while ago and
+# nothing new has started since" — the second case is the NORMAL, common
+# state (most of the time nothing is running) and must never be reported as
+# "stalled". To tell them apart, we look at how quickly the file's last few
+# lines were written relative to each other (its recent "cadence") before it
+# went quiet. If it was writing every few seconds/tens of seconds right up
+# until the last line, that's real evidence a task was actively in flight —
+# an abrupt gap after that IS a meaningful stall signal. If the file has too
+# few lines, or its own recent cadence was already slow/sparse, there's no
+# evidence anything was "in flight" at all, so we do not call it stalled.
+CADENCE_LOOKBACK_LINES = 6        # how many trailing lines to sample for cadence
+CADENCE_ACTIVE_MAX_GAP_SECS = 60  # median inter-line gap must be under this to
+                                   # count as "was in an active rhythm"
+CADENCE_MIN_SAMPLES = 2           # need at least this many parsed timestamps
 
 # Matched against raw transcript text, which is JSON-serialized and can
 # contain arbitrary user/assistant prose (including, e.g., someone asking
@@ -158,18 +178,87 @@ def _scan_fresh_files_for_errors(root: Path, now: float) -> tuple[int, int, int,
     return rl, billing, auth, scanned
 
 
+def _tail_lines(path: Path, n: int) -> list[str]:
+    """Read the last n non-empty lines of a (potentially large) file cheaply,
+    without loading the whole thing — these transcripts can be MBs. Reads in
+    growing chunks from the end until n lines are found or the file start is
+    reached."""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return []
+    chunk = 8192
+    data = b""
+    with open(path, "rb") as f:
+        pos = size
+        while pos > 0 and data.count(b"\n") <= n:
+            step = min(chunk, pos)
+            pos -= step
+            f.seek(pos)
+            data = f.read(step) + data
+            chunk *= 2
+    lines = [ln.decode("utf-8", errors="ignore") for ln in data.splitlines() if ln.strip()]
+    return lines[-n:]
+
+
+def _parse_ts(line: str) -> Optional[float]:
+    """Extract the "timestamp" field (ISO 8601, e.g. 2026-08-23T04:52:14.020Z)
+    from one transcript JSON line, as a unix epoch float. Returns None if the
+    line isn't valid JSON or has no timestamp — both are treated as "no
+    evidence", not an error."""
+    try:
+        obj = json.loads(line)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    ts = obj.get("timestamp") if isinstance(obj, dict) else None
+    if not isinstance(ts, str):
+        return None
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def _was_in_active_rhythm(path: Path) -> bool:
+    """True only if the file's trailing lines show a genuine tight write
+    cadence (real evidence a task was actively mid-flight), not just a
+    single isolated write. This is what turns "quiet for a while" into a
+    meaningful stall signal instead of a guess."""
+    lines = _tail_lines(path, CADENCE_LOOKBACK_LINES)
+    timestamps = sorted(t for t in (_parse_ts(ln) for ln in lines) if t is not None)
+    if len(timestamps) < CADENCE_MIN_SAMPLES:
+        return False  # not enough evidence to claim it was "active"
+    gaps = [b - a for a, b in zip(timestamps, timestamps[1:])]
+    gaps.sort()
+    median_gap = gaps[len(gaps) // 2]
+    return median_gap <= CADENCE_ACTIVE_MAX_GAP_SECS
+
+
 def classify_health(
     agent_age_secs: Optional[float],
     rate_limit_hits: int,
     billing_hits: int,
     auth_hits: int,
+    newest_file: Optional[Path] = None,
 ) -> str:
-    """Priority: billing > auth > stalled > rate_limited > running > idle."""
+    """Priority: billing > auth > stalled > rate_limited > running > idle.
+
+    "stalled" additionally requires cadence evidence (see
+    _was_in_active_rhythm) - being quiet for 90s-10min alone is NOT enough,
+    since that's also just the normal gap between one agent finishing and
+    the next one being dispatched. Without a file to check cadence on, we
+    can never prove a stall, so we fall through to idle rather than guess.
+    """
     if billing_hits > 0:
         return HEALTH_BILLING
     if auth_hits > 0:
         return HEALTH_AUTH
-    if agent_age_secs is not None and RUNNING_WINDOW_SECS < agent_age_secs <= STALLED_WINDOW_SECS:
+    if (
+        agent_age_secs is not None
+        and RUNNING_WINDOW_SECS < agent_age_secs <= STALLED_WINDOW_SECS
+        and newest_file is not None
+        and _was_in_active_rhythm(newest_file)
+    ):
         return HEALTH_STALLED
     if rate_limit_hits > RATE_LIMIT_LINE_THRESHOLD:
         return HEALTH_RATE_LIMITED
@@ -191,7 +280,7 @@ def scan(root: Path = CLAUDE_PROJECTS_DIR) -> Snapshot:
             active_project = decode_project_dir(raw)
 
     rl, billing, auth, _ = _scan_fresh_files_for_errors(root, now)
-    health = classify_health(agent_age, rl, billing, auth)
+    health = classify_health(agent_age, rl, billing, auth, newest_path)
 
     return Snapshot(
         health=health,

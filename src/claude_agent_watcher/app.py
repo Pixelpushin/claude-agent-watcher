@@ -30,7 +30,7 @@ TITLES = {
 STATE_LABELS = {
     scanner.HEALTH_RUNNING: "A background sub-agent is actively writing output",
     scanner.HEALTH_IDLE: "No background sub-agent activity recently (normal)",
-    scanner.HEALTH_STALLED: "Was active moments ago, then abruptly went quiet — may be hung",
+    scanner.HEALTH_STALLED: "No sub-agent activity in a while, after a real burst of work — could be done, could be stuck. Worth a look, not a certainty.",
     scanner.HEALTH_RATE_LIMITED: "Rate-limited (429/529) — slow but alive",
     scanner.HEALTH_BILLING: "LLM billing/quota error — blocked, needs you",
     scanner.HEALTH_AUTH: "API key / auth error — blocked, needs you",
@@ -39,7 +39,11 @@ STATE_LABELS = {
 NOTIFY_COPY = {
     scanner.HEALTH_BILLING: ("Claude Agent Watcher: BILLING", "LLM credit/quota problem detected — a background agent is blocked."),
     scanner.HEALTH_AUTH: ("Claude Agent Watcher: AUTH", "API key / auth error detected — a background agent is blocked."),
-    scanner.HEALTH_STALLED: ("Claude Agent Watcher: STALLED", "A background sub-agent went quiet abruptly and may be hung."),
+    # Deliberately hedged: Claude Code writes no "done" marker into these
+    # transcripts, so a finished agent and a stuck one look the same from
+    # here. This can't promise something's wrong - only that it's worth a
+    # glance. See scanner.STALLED_WINDOW_SECS for why the timing.
+    scanner.HEALTH_STALLED: ("Claude Agent Watcher: no activity in a while", "A background sub-agent had a burst of activity, then went quiet. Might just be done — might be stuck. Worth checking."),
 }
 
 
