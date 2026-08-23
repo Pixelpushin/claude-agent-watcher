@@ -1,0 +1,32 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "claude-agent-watcher"
+version = "0.1.0"
+description = "macOS menu bar app that watches Claude Code background sub-agent activity across every project on your machine"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.9"
+authors = [{ name = "Pixelpushin" }]
+keywords = ["claude-code", "menu-bar", "macos", "rumps", "anthropic", "agents"]
+classifiers = [
+  "Environment :: MacOS X",
+  "Operating System :: MacOS",
+  "Programming Language :: Python :: 3",
+  "Topic :: Utilities",
+]
+dependencies = [
+  "rumps>=0.4.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Pixelpushin/claude-agent-watcher"
+Issues = "https://github.com/Pixelpushin/claude-agent-watcher/issues"
+
+[project.scripts]
+claude-agent-watcher = "claude_agent_watcher.app:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/claude_agent_watcher"]
